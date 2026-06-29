@@ -42,7 +42,7 @@ public class CustomizerNetworkVelocity {
     public void onProxyInitialization(ProxyInitializeEvent event) {
         PackConfig config = loadConfig();
 
-        packManager = new PackManager(server, config, logger);
+        packManager = new PackManager(server, config, logger, dataDirectory.resolve("config.yml"));
 
         // Always register the channel + listeners, even with no URL configured: the
         // backend CustomiZer server auto-syncs the pack URL+hash over this channel

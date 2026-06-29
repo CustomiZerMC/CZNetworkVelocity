@@ -55,6 +55,12 @@ public class PluginMessageHandler {
             return;
         }
 
+        // Backend /zpack apply: force re-offer to all currently online players.
+        if ("FORCE_APPLY".equals(action)) {
+            packManager.forceApplyAll();
+            return;
+        }
+
         if (!"CHECK_PACK".equals(action)) return;
 
         UUID playerUuid;
