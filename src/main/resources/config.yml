@@ -1,0 +1,23 @@
+pack:
+  # ── AUTO-SYNC ──────────────────────────────────────────────────────────────
+  # You normally DON'T need to set url/hash. When a backend CustomiZer server has
+  #   resourcepack:
+  #     network:
+  #       velocity: true
+  # it automatically sends this proxy the current pack URL + hash (and re-sends it
+  # whenever you run /zpack zip), so the proxy always serves the right pack with the
+  # correct hash — no manual copying, no stale hashes.
+  #
+  # The values below are only a FALLBACK, used before the backend has synced (e.g. if
+  # a player connects to the proxy before any backend came online). Leave url blank to
+  # disable the fallback and wait for the backend to sync.
+  url: ""
+
+  # Optional fallback SHA-1 hash (40-char hex). Ignored once the backend auto-syncs.
+  hash: ""
+
+  # If true, players who decline the pack are kicked
+  required: false
+
+  # Message shown to players when the pack offer appears
+  prompt: "Please accept the resource pack to play on this server!"

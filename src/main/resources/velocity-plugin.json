@@ -1,0 +1,8 @@
+{
+  "id": "customizernetworkvelocity",
+  "name": "CustomizerNetworkVelocity",
+  "version": "${version}",
+  "description": "Sends the resource pack once from the proxy so players never re-download on server switch",
+  "authors": ["el211"],
+  "main": "fr.oreo.customizerNetworkVelocity.CustomizerNetworkVelocity"
+}
