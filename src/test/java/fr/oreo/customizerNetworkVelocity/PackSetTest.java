@@ -51,6 +51,16 @@ class PackSetTest {
         assertEquals(1, packs.entries().size());
     }
 
+    @Test void cacheReadsBackEveryPack() throws Exception {
+        var file = java.nio.file.Files.createTempFile("packs", ".cache");
+        java.nio.file.Files.writeString(file, "full\tu/full\t" + FULL + "\nfull@769-770\tu/old\t" + LEGACY + "\nbroken line\n");
+        PackSet packs = PackManager.readCache(file);
+        assertEquals(2, packs.entries().size());
+        assertEquals(LEGACY, packs.choose(null, 770).hash());
+        java.nio.file.Files.writeString(file, "feather\tu/f\t" + FEATHER + "\n");
+        assertNull(PackManager.readCache(file), "a cache must start with the main pack");
+    }
+
     @Test void emptyMessageIsIgnored() {
         var out = ByteStreams.newDataOutput();
         out.writeUTF("PACK_INFO");

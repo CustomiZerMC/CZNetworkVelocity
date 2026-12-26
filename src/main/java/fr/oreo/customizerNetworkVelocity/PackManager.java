@@ -20,6 +20,8 @@ import java.util.concurrent.TimeUnit;
 public class PackManager {
 
     private final ProxyServer server;
+    /** The plugin instance: Velocity's scheduler only accepts tasks owned by a plugin. */
+    private final Object plugin;
     private final PackConfig config;
     private final Logger logger;
     private final Path configPath;
@@ -37,12 +39,15 @@ public class PackManager {
     /** Backend the current packs came from; later syncs from other backends are ignored. */
     private volatile String source;
 
-    public PackManager(ProxyServer server, PackConfig config, Logger logger, Path configPath) {
+    public PackManager(Object plugin, ProxyServer server, PackConfig config, Logger logger, Path configPath) {
+        this.plugin = plugin;
         this.server = server;
         this.config = config;
         this.logger = logger;
         this.configPath = configPath;
-        this.packs = config.url().isBlank() ? null : PackSet.of(config.url(), config.hash());
+        PackSet cached = configPath == null ? null : readCache(configPath.resolveSibling(CACHE));
+        this.packs = cached != null && cached.main().url().equals(config.url()) ? cached
+                : config.url().isBlank() ? null : PackSet.of(config.url(), config.hash());
         this.source = config.sourceServer().isBlank() ? null : config.sourceServer();
     }
 
@@ -67,6 +72,7 @@ public class PackManager {
         if (!changed) return;
         logger.info("[Pack] Synced {} pack(s) from backend '{}' (main hash {}).", next.entries().size(), backend, next.main().hash());
         persistConfig(next.main().url(), next.main().hash());
+        writeCache(next);
         failed.clear();
         for (Player p : server.getAllPlayers()) sendPackIfNeeded(p);
     }
@@ -85,11 +91,39 @@ public class PackManager {
         }
     }
 
+    /** Every synced pack, so the first players after a proxy restart get their version's pack in one download. */
+    static final String CACHE = "packs.cache";
+
+    private void writeCache(PackSet set) {
+        if (configPath == null) return;
+        StringBuilder text = new StringBuilder();
+        for (PackSet.Entry e : set.entries()) text.append(e.key()).append('\t').append(e.url()).append('\t').append(e.hash()).append('\n');
+        try {
+            java.nio.file.Files.writeString(configPath.resolveSibling(CACHE), text, StandardCharsets.UTF_8);
+        } catch (IOException e) {
+            logger.warn("[Pack] Could not save {}: {}", CACHE, e.getMessage());
+        }
+    }
+
+    static PackSet readCache(Path file) {
+        try {
+            if (!java.nio.file.Files.isRegularFile(file)) return null;
+            List<PackSet.Entry> entries = new ArrayList<>();
+            for (String line : java.nio.file.Files.readAllLines(file, StandardCharsets.UTF_8)) {
+                String[] f = line.split("\t", -1);
+                if (f.length == 3 && !f[1].isBlank()) entries.add(new PackSet.Entry(f[0], f[1], f[2]));
+            }
+            return entries.isEmpty() || !entries.get(0).key().equals("full") ? null : new PackSet(List.copyOf(entries));
+        } catch (IOException e) {
+            return null;
+        }
+    }
+
     /** After login, waits briefly so Feather and Lunar can announce themselves before the offer. */
     public void offerAfterLogin(Player player) {
         long delay = config.offerDelayMs();
         if (delay <= 0) { sendPackIfNeeded(player); return; }
-        server.getScheduler().buildTask(this, () -> { if (player.isActive()) sendPackIfNeeded(player); })
+        server.getScheduler().buildTask(plugin, () -> { if (player.isActive()) sendPackIfNeeded(player); })
                 .delay(delay, TimeUnit.MILLISECONDS).schedule();
     }
 
@@ -118,6 +152,7 @@ public class PackManager {
                 // One id per pack content, so a client never stacks two copies of the same pack.
                 .setId(UUID.nameUUIDFromBytes(("customizer:" + pack.hash()).getBytes(StandardCharsets.UTF_8)));
         if (pack.hash().matches("[0-9a-fA-F]{40}")) builder.setHash(HexFormat.of().parseHex(pack.hash()));
+        logger.info("[Pack] Offering {} the {} pack ({}).", player.getUsername(), pack.key(), pack.hash());
         if (previous != null) player.clearResourcePacks();
         player.sendResourcePackOffer(builder.build());
     }
