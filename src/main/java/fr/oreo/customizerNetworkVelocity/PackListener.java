@@ -3,10 +3,13 @@ package fr.oreo.customizerNetworkVelocity;
 import com.velocitypowered.api.event.Subscribe;
 import com.velocitypowered.api.event.connection.DisconnectEvent;
 import com.velocitypowered.api.event.connection.PostLoginEvent;
+import com.velocitypowered.api.event.player.PlayerChannelRegisterEvent;
+import com.velocitypowered.api.event.player.PlayerClientBrandEvent;
 import com.velocitypowered.api.event.player.PlayerResourcePackStatusEvent;
 import com.velocitypowered.api.event.player.ServerPostConnectEvent;
 import org.slf4j.Logger;
 
+import java.util.Locale;
 import java.util.UUID;
 
 public class PackListener {
@@ -19,54 +22,56 @@ public class PackListener {
         this.logger = logger;
     }
 
-    /**
-     * Send the pack when the player first connects to the proxy.
-     * This fires once per session — before they reach any backend server.
-     */
+    /** The pack is offered once per session, shortly after login. */
     @Subscribe
     public void onPostLogin(PostLoginEvent event) {
-        packManager.sendPackIfNeeded(event.getPlayer());
+        packManager.offerAfterLogin(event.getPlayer());
     }
 
-    /**
-     * When a player switches servers, re-send only if somehow they don't have it yet.
-     * In normal flow this is a no-op because the pack is already applied from onPostLogin.
-     */
+    /** Normally a no-op: switching servers keeps the pack the player already has. */
     @Subscribe
     public void onServerSwitch(ServerPostConnectEvent event) {
         packManager.sendPackIfNeeded(event.getPlayer());
     }
 
-    /**
-     * Track the result of the resource pack offer.
-     */
+    /** Feather registers feather:client, Lunar the Apollo channels, as CustomiZer detects them on the backend. */
+    @Subscribe
+    public void onChannels(PlayerChannelRegisterEvent event) {
+        for (var channel : event.getChannels()) {
+            String id = channel.getId().toLowerCase(Locale.ROOT);
+            if (id.equals("feather:client")) packManager.clientDetected(event.getPlayer(), "feather");
+            else if (id.startsWith("lunar:") || id.startsWith("lunarclient:")) packManager.clientDetected(event.getPlayer(), "lunar");
+        }
+    }
+
+    @Subscribe
+    public void onBrand(PlayerClientBrandEvent event) {
+        String brand = event.getBrand() == null ? "" : event.getBrand().toLowerCase(Locale.ROOT);
+        if (brand.contains("feather")) packManager.clientDetected(event.getPlayer(), "feather");
+        else if (brand.contains("lunar")) packManager.clientDetected(event.getPlayer(), "lunar");
+    }
+
     @Subscribe
     public void onResourcePackStatus(PlayerResourcePackStatusEvent event) {
         UUID uuid = event.getPlayer().getUniqueId();
         String name = event.getPlayer().getUsername();
-
         switch (event.getStatus()) {
-            case SUCCESSFUL:
+            case SUCCESSFUL -> {
                 packManager.markApplied(uuid);
-                logger.info("[Pack] {} applied the resource pack.", name);
-                break;
-            case DECLINED:
+                logger.info("[Pack] {} loaded the resource pack.", name);
+            }
+            case DECLINED -> {
                 packManager.markDeclined(uuid);
                 logger.info("[Pack] {} declined the resource pack.", name);
-                break;
-            case FAILED_DOWNLOAD:
+            }
+            case FAILED_DOWNLOAD, INVALID_URL, FAILED_RELOAD -> {
                 packManager.markFailed(uuid);
-                logger.warn("[Pack] {} failed to download the resource pack.", name);
-                break;
-            default:
-                // ACCEPTED = download started, no action needed yet
-                break;
+                logger.warn("[Pack] {} could not load the resource pack ({}).", name, event.getStatus());
+            }
+            default -> { }
         }
     }
 
-    /**
-     * Clean up when the player disconnects so the next session starts fresh.
-     */
     @Subscribe
     public void onDisconnect(DisconnectEvent event) {
         packManager.cleanup(event.getPlayer().getUniqueId());

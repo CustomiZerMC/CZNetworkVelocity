@@ -1,41 +1,40 @@
 package fr.oreo.customizerNetworkVelocity;
 
 import com.google.common.io.ByteArrayDataInput;
-import com.google.common.io.ByteArrayDataOutput;
 import com.google.common.io.ByteStreams;
 import com.velocitypowered.api.event.Subscribe;
 import com.velocitypowered.api.event.connection.PluginMessageEvent;
-import com.velocitypowered.api.proxy.Player;
 import com.velocitypowered.api.proxy.ServerConnection;
 
-import java.util.UUID;
+import java.util.ArrayList;
+import java.util.List;
 
 /**
- * Handles plugin messages from backend CustomiZer servers on the "customizer:network" channel.
- *
- * Protocol (all strings as DataOutput UTF):
- *   Backend → Proxy :  "CHECK_PACK" | "<playerUUID>"
- *   Proxy   → Backend:  "PACK_STATUS" | "<playerUUID>" | <boolean hasPack>
- *
- * In your backend CustomiZer plugin, before sending a pack, send CHECK_PACK and wait for
- * PACK_STATUS. If hasPack == true, skip sending — the player already has it from the proxy.
+ * Messages from backend CustomiZer servers on "customizer:network" (strings as DataOutput UTF):
+ * <ul>
+ *   <li>PACK_INFO | url | hash [| key | url | hash ...]: the current pack and its variants, see {@link PackSet}</li>
+ *   <li>FORCE_APPLY: /zpack apply, offer the pack again to everyone</li>
+ *   <li>BEDROCK_INFO | folder URL | SHA-256 of the export index: install the Bedrock export into Geyser</li>
+ * </ul>
+ * Messages from players are never trusted: only a backend connection may send them.
  */
 public class PluginMessageHandler {
 
     private final PackManager packManager;
+    private final BedrockSync bedrock;
 
-    public PluginMessageHandler(PackManager packManager) {
+    public PluginMessageHandler(PackManager packManager, BedrockSync bedrock) {
         this.packManager = packManager;
+        this.bedrock = bedrock;
     }
 
     @Subscribe
     public void onPluginMessage(PluginMessageEvent event) {
         if (!event.getIdentifier().equals(CustomizerNetworkVelocity.CHANNEL)) return;
-        // Only handle messages coming FROM a backend server
-        if (!(event.getSource() instanceof ServerConnection connection)) return;
-
-        // Mark as handled so it doesn't get forwarded to the client
+        // Never forward this channel, whichever side sent it: a client must not reach the backend with it.
         event.setResult(PluginMessageEvent.ForwardResult.handled());
+        if (!(event.getSource() instanceof ServerConnection connection)) return;
+        String backend = connection.getServerInfo().getName();
 
         ByteArrayDataInput in = ByteStreams.newDataInput(event.getData());
         String action;
@@ -44,39 +43,36 @@ public class PluginMessageHandler {
         } catch (IllegalStateException e) {
             return;
         }
-
-        // Backend auto-sync: "PACK_INFO" | <url> | <hash>  → use this pack from now on.
-        if ("PACK_INFO".equals(action)) {
-            try {
-                String url = in.readUTF();
-                String hash = in.readUTF();
-                packManager.updatePackInfo(url, hash);
-            } catch (IllegalStateException ignored) {}
-            return;
+        switch (action) {
+            case "PACK_INFO" -> {
+                PackSet packs = readPacks(in);
+                if (packs != null) packManager.updatePacks(backend, packs);
+            }
+            case "FORCE_APPLY" -> { if (packManager.accepts(backend)) packManager.forceApplyAll(); }
+            case "BEDROCK_INFO" -> {
+                if (bedrock == null || !packManager.accepts(backend)) return;
+                try {
+                    bedrock.offer(in.readUTF(), in.readUTF());
+                } catch (IllegalStateException ignored) {}
+            }
+            default -> { }
         }
+    }
 
-        // Backend /zpack apply: force re-offer to all currently online players.
-        if ("FORCE_APPLY".equals(action)) {
-            packManager.forceApplyAll();
-            return;
-        }
-
-        if (!"CHECK_PACK".equals(action)) return;
-
-        UUID playerUuid;
+    static PackSet readPacks(ByteArrayDataInput in) {
+        List<PackSet.Entry> entries = new ArrayList<>();
         try {
-            playerUuid = UUID.fromString(in.readUTF());
-        } catch (IllegalArgumentException | IllegalStateException e) {
-            return;
+            entries.add(new PackSet.Entry("full", in.readUTF(), in.readUTF()));
+        } catch (IllegalStateException e) {
+            return null;
         }
-
-        boolean hasPack = packManager.hasApplied(playerUuid);
-
-        ByteArrayDataOutput out = ByteStreams.newDataOutput();
-        out.writeUTF("PACK_STATUS");
-        out.writeUTF(playerUuid.toString());
-        out.writeBoolean(hasPack);
-
-        connection.sendPluginMessage(CustomizerNetworkVelocity.CHANNEL, out.toByteArray());
+        while (entries.size() < 64) {
+            try {
+                entries.add(new PackSet.Entry(in.readUTF(), in.readUTF(), in.readUTF()));
+            } catch (IllegalStateException end) {
+                break;
+            }
+        }
+        return new PackSet(List.copyOf(entries));
     }
 }

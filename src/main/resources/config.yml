@@ -1,23 +1,40 @@
 pack:
   # ── AUTO-SYNC ──────────────────────────────────────────────────────────────
-  # You normally DON'T need to set url/hash. When a backend CustomiZer server has
+  # You normally DON'T need to set url/hash. A backend CustomiZer server with
   #   resourcepack:
   #     network:
   #       velocity: true
-  # it automatically sends this proxy the current pack URL + hash (and re-sends it
-  # whenever you run /zpack zip), so the proxy always serves the right pack with the
-  # correct hash — no manual copying, no stale hashes.
+  # sends this proxy its pack URL and hash (again after every /zpack zip), plus the
+  # Feather, Lunar and per-version copies CustomiZer builds. The proxy offers each
+  # player the right one once, and keeps it across server switches.
   #
-  # The values below are only a FALLBACK, used before the backend has synced (e.g. if
-  # a player connects to the proxy before any backend came online). Leave url blank to
-  # disable the fallback and wait for the backend to sync.
+  # The values below are only a FALLBACK, used before a backend has synced. The proxy
+  # writes the last synced pack here so it survives a restart.
   url: ""
 
-  # Optional fallback SHA-1 hash (40-char hex). Ignored once the backend auto-syncs.
+  # Optional fallback SHA-1 hash (40-char hex). Ignored once a backend syncs.
   hash: ""
+
+  # Backend (its name in velocity.toml) whose pack the proxy serves. Leave blank to use
+  # the first backend that syncs. Set it when your backends build different packs.
+  source-server: ""
+
+  # Wait after login, in milliseconds, so Feather and Lunar clients can announce
+  # themselves and get their own pack in one download. 0 offers immediately.
+  offer-delay-ms: 1000
 
   # If true, players who decline the pack are kicked
   required: false
 
   # Message shown to players when the pack offer appears
   prompt: "Please accept the resource pack to play on this server!"
+
+bedrock:
+  # When Geyser runs on this proxy, install the backend's Bedrock packs and mappings
+  # into Geyser's packs/ and custom_mappings/ folders, like CustomiZer does for
+  # Geyser-Spigot. The backend serves them; every file is checked against its SHA-256.
+  # Restart the proxy after new mappings; texture-only changes apply on reconnect.
+  enabled: true
+
+  # Geyser's data folder, relative to the proxy's plugins/ folder.
+  geyser-folder: "Geyser-Velocity"
