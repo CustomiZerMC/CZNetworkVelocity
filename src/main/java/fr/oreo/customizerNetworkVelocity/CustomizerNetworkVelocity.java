@@ -17,10 +17,7 @@ import java.nio.file.Path;
 
 public class CustomizerNetworkVelocity {
 
-    /**
-     * Plugin messaging channel.
-     * Backend servers send "CHECK_PACK|<uuid>" and receive "PACK_STATUS|<uuid>|<true/false>".
-     */
+    /** Plugin messaging channel shared with CustomiZer backends (resourcepack.network.velocity: true). */
     public static final MinecraftChannelIdentifier CHANNEL =
             MinecraftChannelIdentifier.from("customizer:network");
 
@@ -29,6 +26,7 @@ public class CustomizerNetworkVelocity {
     private final Path dataDirectory;
 
     private PackManager packManager;
+    private BedrockSync bedrockSync;
 
     @Inject
     public CustomizerNetworkVelocity(ProxyServer server, Logger logger,
@@ -42,7 +40,7 @@ public class CustomizerNetworkVelocity {
     public void onProxyInitialization(ProxyInitializeEvent event) {
         PackConfig config = loadConfig();
 
-        packManager = new PackManager(server, config, logger, dataDirectory.resolve("config.yml"));
+        packManager = new PackManager(this, server, config, logger, dataDirectory.resolve("config.yml"));
 
         // Always register the channel + listeners, even with no URL configured: the
         // backend CustomiZer server auto-syncs the pack URL+hash over this channel
@@ -50,7 +48,8 @@ public class CustomizerNetworkVelocity {
         // auto-sync could never work. A blank URL is a safe no-op until the sync arrives.
         server.getEventManager().register(this, new PackListener(packManager, logger));
         server.getChannelRegistrar().register(CHANNEL);
-        server.getEventManager().register(this, new PluginMessageHandler(packManager));
+        bedrockSync = startBedrock(config);
+        server.getEventManager().register(this, new PluginMessageHandler(packManager, bedrockSync));
 
         if (config.url().isBlank()) {
             logger.info("CustomizerNetworkVelocity enabled | no fallback URL set — "
@@ -59,6 +58,24 @@ public class CustomizerNetworkVelocity {
             logger.info("CustomizerNetworkVelocity enabled | fallback URL: {}", config.url());
             logger.info("Required: {} | Hash set: {}", config.required(), !config.hash().isBlank());
         }
+    }
+
+    /** Installs the backend's Bedrock export into Geyser-Velocity, when Geyser runs on this proxy. */
+    private BedrockSync startBedrock(PackConfig config) {
+        if (!config.bedrockSync()) return null;
+        Path geyser = dataDirectory.toAbsolutePath().getParent().resolve(config.geyserFolder()).normalize();
+        boolean present = server.getPluginManager().isLoaded("geyser") || Files.isDirectory(geyser);
+        if (!present) {
+            logger.info("Geyser-Velocity not found: Bedrock packs are not installed by this proxy.");
+            return null;
+        }
+        logger.info("Bedrock packs and mappings from the backend will be installed into {}", geyser);
+        return new BedrockSync(geyser, logger);
+    }
+
+    @Subscribe
+    public void onProxyShutdown(com.velocitypowered.api.event.proxy.ProxyShutdownEvent event) {
+        if (bedrockSync != null) bedrockSync.shutdown();
     }
 
     private PackConfig loadConfig() {
@@ -81,11 +98,16 @@ public class CustomizerNetworkVelocity {
             boolean req    = root.node("pack", "required").getBoolean(false);
             String prompt  = root.node("pack", "prompt").getString("Please accept the resource pack!");
 
+            String source  = root.node("pack", "source-server").getString("");
+            long delay     = root.node("pack", "offer-delay-ms").getLong(1000);
+            boolean bedrock = root.node("bedrock", "enabled").getBoolean(true);
+            String geyser  = root.node("bedrock", "geyser-folder").getString("Geyser-Velocity");
+
             // A blank url is valid: it means "no fallback, rely on backend auto-sync".
-            return new PackConfig(url, hash, req, prompt);
+            return new PackConfig(url, hash, req, prompt, source, Math.max(0, delay), bedrock, geyser);
         } catch (IOException e) {
             logger.error("Failed to load config.yml — continuing with defaults (auto-sync only)", e);
-            return new PackConfig("", "", false, "Please accept the resource pack!");
+            return new PackConfig("", "", false, "Please accept the resource pack!", "", 1000, true, "Geyser-Velocity");
         }
     }
 }

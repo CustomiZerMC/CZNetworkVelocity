@@ -10,164 +10,190 @@ import org.spongepowered.configurate.yaml.NodeStyle;
 import org.spongepowered.configurate.yaml.YamlConfigurationLoader;
 
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
-import java.util.Set;
-import java.util.UUID;
+import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.TimeUnit;
 
+/** Sends each player the right CustomiZer pack once per session, from the proxy. */
 public class PackManager {
 
     private final ProxyServer server;
+    /** The plugin instance: Velocity's scheduler only accepts tasks owned by a plugin. */
+    private final Object plugin;
     private final PackConfig config;
     private final Logger logger;
     private final Path configPath;
 
-    // Players who have successfully applied the pack this session
-    private final Set<UUID> applied  = ConcurrentHashMap.newKeySet();
-    // Players whose download is in-flight (ACCEPTED but not SUCCESSFUL yet)
-    private final Set<UUID> pending  = ConcurrentHashMap.newKeySet();
-    // Players whose download failed — don't retry until next session
-    private final Set<UUID> failed   = ConcurrentHashMap.newKeySet();
+    /** Hash of the pack each player loaded, or is downloading. */
+    private final Map<UUID, String> offered = new ConcurrentHashMap<>();
+    private final Set<UUID> applied = ConcurrentHashMap.newKeySet();
+    /** Players whose download failed: not retried this session unless the pack changes. */
+    private final Set<UUID> failed = ConcurrentHashMap.newKeySet();
+    /** "feather" or "lunar" for players whose client announced itself. */
+    private final Map<UUID, String> clients = new ConcurrentHashMap<>();
+    private final Set<String> warnedServers = ConcurrentHashMap.newKeySet();
 
-    // Auto-synced url+hash from the backend CustomiZer plugin (PACK_INFO message).
-    // When set, these override config.yml so the proxy always serves the current pack.
-    private volatile String runtimeUrl  = null;
-    private volatile String runtimeHash = null;
+    private volatile PackSet packs;
+    /** Backend the current packs came from; later syncs from other backends are ignored. */
+    private volatile String source;
 
-    public PackManager(ProxyServer server, PackConfig config, Logger logger, Path configPath) {
+    public PackManager(Object plugin, ProxyServer server, PackConfig config, Logger logger, Path configPath) {
+        this.plugin = plugin;
         this.server = server;
         this.config = config;
         this.logger = logger;
         this.configPath = configPath;
+        PackSet cached = configPath == null ? null : readCache(configPath.resolveSibling(CACHE));
+        this.packs = cached != null && cached.main().url().equals(config.url()) ? cached
+                : config.url().isBlank() ? null : PackSet.of(config.url(), config.hash());
+        this.source = config.sourceServer().isBlank() ? null : config.sourceServer();
     }
 
-    private String effectiveUrl()  { return runtimeUrl  != null ? runtimeUrl  : config.url();  }
-    private String effectiveHash() { return runtimeHash != null ? runtimeHash : config.hash(); }
+    /** Whether a message from this backend may change the packs. */
+    public boolean accepts(String backend) {
+        if (!config.sourceServer().isBlank()) return config.sourceServer().equalsIgnoreCase(backend);
+        return source == null || source.equalsIgnoreCase(backend);
+    }
 
-    /**
-     * Updates the pack URL+hash from the backend (auto-sync). If they changed, forgets the
-     * "applied" state and re-offers the new pack to everyone currently online so a /zpack zip
-     * on the backend updates players live — no manual config edit needed.
-     * Also persists the new values to config.yml so they survive a proxy restart.
-     */
-    public void updatePackInfo(String url, String hash) {
-        if (url == null || url.isBlank()) return;
-        boolean changed = !url.equals(runtimeUrl) || (hash != null && !hash.equals(runtimeHash));
-        runtimeUrl  = url;
-        runtimeHash = (hash == null) ? "" : hash;
-        logger.info("[Pack] Auto-synced pack from backend: " + url + " (hash " + runtimeHash + ")");
-        persistConfig(url, runtimeHash);
-        if (changed) {
-            applied.clear();
-            pending.clear();
-            failed.clear();
-            for (Player p : server.getAllPlayers()) sendPackIfNeeded(p);
+    /** PACK_INFO from a backend. Changed packs are offered again to everyone online. */
+    public synchronized void updatePacks(String backend, PackSet next) {
+        if (next == null || next.main().url().isBlank()) return;
+        if (!accepts(backend)) {
+            if (warnedServers.add(backend.toLowerCase(Locale.ROOT)) && packs != null && !packs.equals(next))
+                logger.warn("[Pack] Backend '{}' builds a different pack than '{}'. The proxy keeps serving the pack of '{}'."
+                        + " Set pack.source-server in config.yml to choose which backend's pack is used.", backend, source, source);
+            return;
         }
+        source = backend;
+        boolean changed = !next.equals(packs);
+        packs = next;
+        if (!changed) return;
+        logger.info("[Pack] Synced {} pack(s) from backend '{}' (main hash {}).", next.entries().size(), backend, next.main().hash());
+        persistConfig(next.main().url(), next.main().hash());
+        writeCache(next);
+        failed.clear();
+        for (Player p : server.getAllPlayers()) sendPackIfNeeded(p);
     }
 
-    /** Writes the synced url+hash back to config.yml so they survive a proxy restart. */
+    /** Writes the main pack back to config.yml as the fallback for the next proxy start. */
     private void persistConfig(String url, String hash) {
         if (configPath == null) return;
         try {
-            YamlConfigurationLoader loader = YamlConfigurationLoader.builder()
-                    .path(configPath)
-                    .nodeStyle(NodeStyle.BLOCK)
-                    .build();
+            YamlConfigurationLoader loader = YamlConfigurationLoader.builder().path(configPath).nodeStyle(NodeStyle.BLOCK).build();
             ConfigurationNode root = loader.load();
             root.node("pack", "url").set(url);
             root.node("pack", "hash").set(hash);
             loader.save(root);
-            logger.info("[Pack] Persisted url+hash to config.yml");
         } catch (IOException e) {
-            logger.warn("[Pack] Could not persist url+hash to config.yml: {}", e.getMessage());
+            logger.warn("[Pack] Could not save the pack URL to config.yml: {}", e.getMessage());
         }
     }
 
-    /**
-     * Sends the resource pack to the player.
-     * No-op if the pack is already applied or pending for this player.
-     */
+    /** Every synced pack, so the first players after a proxy restart get their version's pack in one download. */
+    static final String CACHE = "packs.cache";
+
+    private void writeCache(PackSet set) {
+        if (configPath == null) return;
+        StringBuilder text = new StringBuilder();
+        for (PackSet.Entry e : set.entries()) text.append(e.key()).append('\t').append(e.url()).append('\t').append(e.hash()).append('\n');
+        try {
+            java.nio.file.Files.writeString(configPath.resolveSibling(CACHE), text, StandardCharsets.UTF_8);
+        } catch (IOException e) {
+            logger.warn("[Pack] Could not save {}: {}", CACHE, e.getMessage());
+        }
+    }
+
+    static PackSet readCache(Path file) {
+        try {
+            if (!java.nio.file.Files.isRegularFile(file)) return null;
+            List<PackSet.Entry> entries = new ArrayList<>();
+            for (String line : java.nio.file.Files.readAllLines(file, StandardCharsets.UTF_8)) {
+                String[] f = line.split("\t", -1);
+                if (f.length == 3 && !f[1].isBlank()) entries.add(new PackSet.Entry(f[0], f[1], f[2]));
+            }
+            return entries.isEmpty() || !entries.get(0).key().equals("full") ? null : new PackSet(List.copyOf(entries));
+        } catch (IOException e) {
+            return null;
+        }
+    }
+
+    /** After login, waits briefly so Feather and Lunar can announce themselves before the offer. */
+    public void offerAfterLogin(Player player) {
+        long delay = config.offerDelayMs();
+        if (delay <= 0) { sendPackIfNeeded(player); return; }
+        server.getScheduler().buildTask(plugin, () -> { if (player.isActive()) sendPackIfNeeded(player); })
+                .delay(delay, TimeUnit.MILLISECONDS).schedule();
+    }
+
+    /** Remembers a Feather or Lunar client; offers its pack if it already got the normal one. */
+    public void clientDetected(Player player, String client) {
+        if (clients.put(player.getUniqueId(), client) == null && offered.containsKey(player.getUniqueId())) sendPackIfNeeded(player);
+    }
+
+    static boolean bedrock(UUID uuid) { return uuid.getMostSignificantBits() == 0L; }
+
+    /** Offers the player's pack unless they already have exactly that one. */
     public void sendPackIfNeeded(Player player) {
         UUID uuid = player.getUniqueId();
-        if (applied.contains(uuid) || pending.contains(uuid) || failed.contains(uuid)) return;
+        // Floodgate gives Bedrock players UUIDs whose top half is 0; Geyser serves them the Bedrock packs instead.
+        if (bedrock(uuid)) return;
+        PackSet current = packs;
+        if (current == null) return;
+        PackSet.Entry pack = current.choose(clients.get(uuid), player.getProtocolVersion().getProtocol());
+        if (pack.hash().equalsIgnoreCase(offered.get(uuid)) || failed.contains(uuid)) return;
+        String previous = offered.put(uuid, pack.hash());
+        applied.remove(uuid);
 
-        // Floodgate (Bedrock via Geyser) players have UUIDs where the most significant bits are 0.
-        // Bedrock clients cannot use Java resource packs — skip them entirely.
-        if (uuid.getMostSignificantBits() == 0L) return;
-
-        String url = effectiveUrl();
-        if (url == null || url.isBlank()) return; // no pack known yet (backend hasn't synced)
-
-        pending.add(uuid);
-
-        ResourcePackInfo.Builder builder = server.createResourcePackBuilder(url)
+        ResourcePackInfo.Builder builder = server.createResourcePackBuilder(pack.url())
                 .setShouldForce(config.required())
                 .setPrompt(Component.text(config.prompt()))
-                .setId(UUID.randomUUID());
-
-        // SHA-1 hash is required for client-side caching — without it the client re-downloads every time
-        String hash = effectiveHash();
-        if (hash != null && !hash.isBlank()) {
-            builder.setHash(hexToBytes(hash));
-        }
-
+                // One id per pack content, so a client never stacks two copies of the same pack.
+                .setId(UUID.nameUUIDFromBytes(("customizer:" + pack.hash()).getBytes(StandardCharsets.UTF_8)));
+        if (pack.hash().matches("[0-9a-fA-F]{40}")) builder.setHash(HexFormat.of().parseHex(pack.hash()));
+        logger.info("[Pack] Offering {} the {} pack ({}).", player.getUsername(), pack.key(), pack.hash());
+        if (previous != null) player.clearResourcePacks();
         player.sendResourcePackOffer(builder.build());
     }
 
-    public void markApplied(UUID uuid) {
-        pending.remove(uuid);
-        applied.add(uuid);
-    }
+    public void markApplied(UUID uuid) { applied.add(uuid); }
 
-    public void markDeclined(UUID uuid) {
-        pending.remove(uuid);
-    }
+    public void markDeclined(UUID uuid) { offered.remove(uuid); applied.remove(uuid); }
 
     public void markFailed(UUID uuid) {
-        pending.remove(uuid);
+        offered.remove(uuid);
         applied.remove(uuid);
         failed.add(uuid);
     }
 
     public void cleanup(UUID uuid) {
+        offered.remove(uuid);
         applied.remove(uuid);
-        pending.remove(uuid);
         failed.remove(uuid);
+        clients.remove(uuid);
     }
 
-    public boolean hasApplied(UUID uuid) {
-        return applied.contains(uuid);
-    }
+    public boolean hasApplied(UUID uuid) { return applied.contains(uuid); }
 
-    /**
-     * Forces the pack to be re-offered to every online player, regardless of their current
-     * tracking state. Triggered by /zpack apply on the backend.
-     */
+    /** /zpack apply on the backend: offers the pack again to everyone online. */
     public void forceApplyAll() {
-        applied.clear();
-        pending.clear();
-        failed.clear();
-        String url = effectiveUrl();
-        if (url == null || url.isBlank()) {
-            logger.warn("[Pack] FORCE_APPLY received but no pack URL is known yet.");
+        if (packs == null) {
+            logger.warn("[Pack] FORCE_APPLY received but no pack is known yet.");
             return;
         }
+        offered.clear();
+        applied.clear();
+        failed.clear();
         int count = 0;
         for (Player p : server.getAllPlayers()) {
+            if (bedrock(p.getUniqueId())) continue;
+            p.clearResourcePacks();
             sendPackIfNeeded(p);
             count++;
         }
-        logger.info("[Pack] Force-offered pack to " + count + " player(s).");
+        logger.info("[Pack] Offered the pack again to {} player(s).", count);
     }
 
-    // Converts a 40-char hex SHA-1 string to 20 bytes
-    private static byte[] hexToBytes(String hex) {
-        int len = hex.length();
-        byte[] data = new byte[len / 2];
-        for (int i = 0; i < len; i += 2) {
-            data[i / 2] = (byte) ((Character.digit(hex.charAt(i), 16) << 4)
-                    + Character.digit(hex.charAt(i + 1), 16));
-        }
-        return data;
-    }
+    PackSet packs() { return packs; }
 }
